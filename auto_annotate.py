@@ -1,8 +1,11 @@
 """
-Auto-annotate face images using RetinaFace (InsightFace) or MTCNN.
+Auto-annotate face images using YOLO or RetinaFace (InsightFace) or MTCNN.
+
+This script creates YOLO-format annotation files (.txt) for face detection training.
+Use this if you need to create annotations for training a custom YOLO face detector.
 
 Example:
-    python auto_annotate.py --dataset_root /mnt/data/dataset --detector retinaface
+    python auto_annotate.py --dataset_root Student_Dataset/Student_images --detector retinaface
 """
 
 from __future__ import annotations
@@ -18,13 +21,18 @@ import numpy as np
 
 try:
     from insightface.app import FaceAnalysis
-except ImportError:  # pragma: no cover
-    FaceAnalysis = None  # type: ignore
+except ImportError:
+    FaceAnalysis = None
 
 try:
     from facenet_pytorch import MTCNN
-except ImportError:  # pragma: no cover
-    MTCNN = None  # type: ignore
+except ImportError:
+    MTCNN = None
+
+try:
+    from ultralytics import YOLO
+except ImportError:
+    YOLO = None
 
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
@@ -36,13 +44,19 @@ def parse_args() -> argparse.Namespace:
         "--dataset_root",
         type=Path,
         required=True,
-        help="Path to dataset root (each student folder contains images).",
+        help="Path to dataset root containing images.",
     )
     parser.add_argument(
         "--detector",
-        choices=("retinaface", "mtcnn"),
+        choices=("yolo", "retinaface", "mtcnn"),
         default="retinaface",
         help="Detector backend to use.",
+    )
+    parser.add_argument(
+        "--yolo_model",
+        type=str,
+        default="yolov8n.pt",
+        help="YOLO model path (only used if --detector yolo).",
     )
     parser.add_argument(
         "--min_score",
@@ -54,7 +68,7 @@ def parse_args() -> argparse.Namespace:
         "--max_faces",
         type=int,
         default=5,
-        help="Maximum faces per image (additional detections are dropped).",
+        help="Maximum faces per image.",
     )
     parser.add_argument(
         "--overwrite",
@@ -64,7 +78,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--save_debug",
         action="store_true",
-        help="Save debug image overlays next to original images.",
+        help="Save debug image overlays.",
     )
     return parser.parse_args()
 
@@ -73,7 +87,11 @@ def collect_images(root: Path) -> List[Path]:
     return sorted([p for p in root.rglob("*") if p.suffix.lower() in IMAGE_EXTS])
 
 
-def ensure_detector(detector_name: str):
+def ensure_detector(detector_name: str, yolo_model: str = None):
+    if detector_name == "yolo":
+        if YOLO is None:
+            raise ImportError("ultralytics not installed. Run `pip install ultralytics`.")
+        return YOLO(yolo_model or "yolov8n.pt")
     if detector_name == "retinaface":
         if FaceAnalysis is None:
             raise ImportError("insightface not installed. Run `pip install insightface`.")
@@ -87,27 +105,52 @@ def ensure_detector(detector_name: str):
     raise ValueError(f"Unsupported detector {detector_name}")
 
 
-def detect_faces(
-    detector, image: np.ndarray, backend: str, min_score: float, max_faces: int
-) -> Iterable[Tuple[float, float, float, float, float]]:
-    if backend == "retinaface":
-        detections = detector.get(image)
-        for det in sorted(detections, key=lambda d: float(d.bbox[4]), reverse=True)[:max_faces]:
-            score = float(det.bbox[4])
-            if score < min_score:
-                continue
-            x1, y1, x2, y2 = map(float, det.bbox[:4])
-            yield x1, y1, x2, y2, score
-    else:
-        boxes, probs = detector.detect(image)
-        if boxes is None:
-            return
-        pairs = sorted(zip(boxes, probs), key=lambda bp: float(bp[1]), reverse=True)[:max_faces]
-        for box, score in pairs:
-            if score < min_score:
-                continue
-            x1, y1, x2, y2 = map(float, box)
-            yield x1, y1, x2, y2, float(score)
+def detect_faces_yolo(detector, image: np.ndarray, min_score: float, max_faces: int) -> Iterable[Tuple[float, float, float, float, float]]:
+    results = detector.predict(image, conf=min_score, verbose=False)
+    if not results or len(results) == 0:
+        return
+    boxes = results[0].boxes
+    if len(boxes) == 0:
+        return
+    for i, box in enumerate(boxes[:max_faces]):
+        x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+        conf = float(box.conf[0].cpu().numpy())
+        yield float(x1), float(y1), float(x2), float(y2), conf
+
+
+def detect_faces_retinaface(detector, image: np.ndarray, min_score: float, max_faces: int) -> Iterable[Tuple[float, float, float, float, float]]:
+    detections = detector.get(image)
+    
+    def _score(det) -> float:
+        s = getattr(det, "det_score", None)
+        if s is None:
+            s = getattr(det, "score", None)
+        if s is None:
+            bbox = getattr(det, "bbox", None)
+            if bbox is not None and len(bbox) > 4:
+                s = float(bbox[4])
+        if s is None:
+            s = 1.0
+        return float(s)
+    
+    for det in sorted(detections, key=_score, reverse=True)[:max_faces]:
+        score = _score(det)
+        if score < min_score:
+            continue
+        x1, y1, x2, y2 = map(float, det.bbox[:4])
+        yield x1, y1, x2, y2, score
+
+
+def detect_faces_mtcnn(detector, image: np.ndarray, min_score: float, max_faces: int) -> Iterable[Tuple[float, float, float, float, float]]:
+    boxes, probs = detector.detect(image)
+    if boxes is None:
+        return
+    pairs = sorted(zip(boxes, probs), key=lambda bp: float(bp[1]), reverse=True)[:max_faces]
+    for box, score in pairs:
+        if score < min_score:
+            continue
+        x1, y1, x2, y2 = map(float, box)
+        yield x1, y1, x2, y2, float(score)
 
 
 def save_yolo_label(label_path: Path, image_shape: Tuple[int, int], boxes: List[Tuple[float, float, float, float]]):
@@ -142,7 +185,7 @@ def main():
     if not dataset_root.exists():
         sys.exit(f"Dataset root {dataset_root} does not exist.")
 
-    detector = ensure_detector(args.detector)
+    detector = ensure_detector(args.detector, args.yolo_model)
     images = collect_images(dataset_root)
     print(f"[INFO] Found {len(images)} images under {dataset_root}.")
 
@@ -158,9 +201,13 @@ def main():
             print(f"[WARN] Failed to read {img_path}, skipping.")
             continue
 
-        detections = list(
-            detect_faces(detector, image[:, :, ::-1] if args.detector == "mtcnn" else image, args.detector, args.min_score, args.max_faces)
-        )
+        if args.detector == "yolo":
+            detections = list(detect_faces_yolo(detector, image, args.min_score, args.max_faces))
+        elif args.detector == "retinaface":
+            detections = list(detect_faces_retinaface(detector, image, args.min_score, args.max_faces))
+        else:  # mtcnn
+            detections = list(detect_faces_mtcnn(detector, image[:, :, ::-1], args.min_score, args.max_faces))
+
         boxes = [(x1, y1, x2, y2) for x1, y1, x2, y2, _ in detections]
         save_yolo_label(label_path, image.shape[:2], boxes)
         if args.save_debug and boxes:

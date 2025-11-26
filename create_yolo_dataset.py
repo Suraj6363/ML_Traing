@@ -2,12 +2,10 @@
 Create YOLO-format dataset splits (train/val/test) from annotated images.
 
 Assumes each image already has a matching `.txt` file with YOLO bbox labels.
-Defaults point to the provided `Student_Dataset/Student_images` and
-`Student_Dataset/Student_text` folders that live beside this script.
+Use this after running auto_annotate.py to create train/val/test splits for YOLO training.
 
 Example:
-    python create_yolo_dataset.py \
-        --train_ratio 0.7 --val_ratio 0.2 --test_ratio 0.1
+    python create_yolo_dataset.py --train_ratio 0.7 --val_ratio 0.2 --test_ratio 0.1
 """
 
 from __future__ import annotations
